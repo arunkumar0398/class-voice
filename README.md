@@ -28,10 +28,11 @@ Open <http://localhost:3000>. Nginx listens on container port 3000, so the docum
 2. Enter an update such as `Class 7 science: photosynthesis completed, acids and bases partly done, continue diagrams next class.`
 3. Select **Review update**, correct any labels or statuses, then select **Confirm & save lesson**.
 4. Open **Pending work**. Ask `What is pending for Class 7 science?` or confirm the selected class and subject. Read the three separately labeled groups.
-5. Ask `Mark diagrams complete for Class 7 science.` or type it. Review the single task match, then confirm it.
-6. Open **Lesson history** to review lesson records and correct a topic status. Each confirmed correction keeps its prior and new status in history.
+5. To try task matching with the seeded data, enter another Class 7 Science lesson with an open next-class task named `Diagrams`, review it, then confirm the lesson. The sample lesson already contains an open `Diagrams` task, so this creates two candidates without deleting or resetting any records.
+6. Ask `Mark diagrams complete for Class 7 science.` or type it. Select the exact candidate using its lesson date, topic context, task instruction, and visible lesson-record label. Select **Review selected task**, check those details, then confirm. If candidates share the same date and instruction, the stable `Lesson record N of M` label distinguishes them. Use **Cancel** to leave every record unchanged.
+7. Open **Lesson history** to review lesson records and correct a topic status. Each confirmed correction keeps its prior and new status in history.
 
-Fictional sample records for Class 7 Science and Class 6 English are seeded when this browser has no saved lessons. They are labeled as sample data in the interface.
+Fictional sample records for Class 7 Science and Class 6 English are seeded when this browser has no saved lessons. They are labeled as sample data in the interface. Reloads and remounts reuse the existing IndexedDB records; sample data is not added again when records already exist. Existing and teacher-created records are preserved.
 
 ## Voice and language limits
 
@@ -44,7 +45,7 @@ The local parser intentionally supports a narrow set of Indian-English and Roman
 - `Class 7 science ka pending kya hai?`
 - `Class 7 science ke diagrams complete mark karo.`
 
-These fixtures test the deterministic text parser. They do **not** show that browser speech recognition can reliably recognize code-switched Hinglish. Browser speech recognition is optional and may be unavailable. The app offers `en-IN` and `hi-IN` recognition locales where supported; Hinglish is not a guaranteed recognition locale. Review/edit recognized text or type it if recognition changes script or misses words. Interim recognition is ignored.
+These fixtures test the deterministic text parser. They do **not** show that browser speech recognition can reliably recognize code-switched Hinglish. Browser speech recognition is optional and may be unavailable. The app offers `en-IN` and `hi-IN` recognition locale choices, but each browser may support neither, one, or both. Locale availability varies; Hinglish is not a guaranteed recognition locale. Review/edit recognized text or type it if recognition changes script or misses words. Interim text is discarded when a session is stopped or switched before it becomes final.
 
 Before the browser speech API is invoked, the app explains that availability and audio processing depend on the browser and may involve its speech provider. The teacher must explicitly opt in inside the app. Microphone permission alone is not treated as consent. The app does not upload audio, transcripts, or structured classroom records, and it makes no claim that browser audio stays on-device.
 
