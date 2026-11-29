@@ -1,9 +1,77 @@
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import App from './App'
-import { getLessons, openLessonDatabase } from './storage/indexedDb'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import App, { joinSpeechText } from './App'
+import { getLessons, openLessonDatabase, putLesson } from './storage/indexedDb'
 import { findTaskCompletionTarget } from './domain/workflow'
+import type { LessonEntry, PendingWork } from './domain/types'
+
+type MockRecognition = {
+  lang: string
+  start: ReturnType<typeof vi.fn>
+  stop: ReturnType<typeof vi.fn>
+  onresult: ((event: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null
+  onerror: ((event: { error: string }) => void) | null
+  onend: (() => void) | null
+}
+
+let recognitionInstances: MockRecognition[] = []
+
+function installRecognitionMock(startError?: Error) {
+  class RecognitionMock implements MockRecognition {
+    lang = ''
+    continuous = false
+    interimResults = false
+    onresult: MockRecognition['onresult'] = null
+    onerror: MockRecognition['onerror'] = null
+    onend: MockRecognition['onend'] = null
+    start = vi.fn(() => { if (startError) throw startError })
+    stop = vi.fn()
+    constructor() { recognitionInstances.push(this) }
+  }
+  Object.defineProperty(window, 'SpeechRecognition', { configurable: true, value: RecognitionMock })
+}
+
+function speechResult(recognition: MockRecognition, transcript: string, isFinal: boolean) {
+  act(() => recognition.onresult?.({ resultIndex: 0, results: [{ isFinal, 0: { transcript } }] }))
+}
+
+async function waitForDemoSeed() {
+  await waitFor(() => expect(document.querySelector('#class-options option[value="Class 7"]')).toBeTruthy())
+}
+
+async function readLessonRecords() {
+  const database = await openLessonDatabase()
+  try { return await getLessons(database) } finally { database.close() }
+}
+
+async function openPending(className = 'Class 7', subject = 'Science') {
+  await waitForDemoSeed()
+  fireEvent.click(screen.getByRole('button', { name: /Pending work/ }))
+  fireEvent.change(screen.getByLabelText('Class'), { target: { value: className } })
+  fireEvent.change(screen.getByLabelText('Subject'), { target: { value: subject } })
+}
+
+async function addDuplicateDemoTask(andTopicCollision = false) {
+  const database = await openLessonDatabase()
+  const lessons = await getLessons(database)
+  const original = lessons.find((lesson) => lesson.id === 'demo-class-7-science')!
+  const duplicate: LessonEntry = {
+    ...original,
+    id: 'lesson-duplicate-diagrams',
+    topics: [
+      ...original.topics.map((topic) => ({ ...topic, id: `duplicate-${topic.id}` })),
+      ...(andTopicCollision ? [{ id: 'duplicate-topic-diagrams', label: 'Diagrams', status: 'partial' as const }] : []),
+    ],
+    tasks: original.tasks.map((task) => ({ ...task, id: `duplicate-${task.id}` })),
+    history: original.history.map((event) => ({ ...event, id: `duplicate-${event.id}` })),
+  }
+  await putLesson(database, duplicate)
+  database.close()
+  cleanup()
+  render(<App />)
+  await waitForDemoSeed()
+}
 
 function resetDatabase(): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -16,6 +84,7 @@ function resetDatabase(): Promise<void> {
 
 beforeEach(async () => {
   await resetDatabase()
+  recognitionInstances = []
   delete (window as Window & { SpeechRecognition?: unknown }).SpeechRecognition
   delete (window as Window & { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition
 })
@@ -60,14 +129,14 @@ describe('ClassVoice teacher flow', () => {
 
   it('keeps text entry usable when speech is unsupported or the teacher declines consent', async () => {
     render(<App />)
-    fireEvent.click(screen.getByRole('button', { name: 'Speak lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
     expect(screen.getByRole('dialog')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Keep typing' }))
     const editor = screen.getByRole('textbox', { name: 'Lesson update text' }) as HTMLTextAreaElement
     fireEvent.change(editor, { target: { value: 'Class 7 science: photosynthesis completed.' } })
     expect(editor.value).toContain('photosynthesis')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Speak lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
     fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
     await waitFor(() => expect(screen.getByText(/Speech recognition is unavailable here/)).toBeTruthy())
     expect(editor.value).toContain('photosynthesis')
@@ -91,7 +160,7 @@ describe('ClassVoice teacher flow', () => {
     }
     Object.defineProperty(window, 'SpeechRecognition', { configurable: true, value: RecognitionMock })
     render(<App />)
-    fireEvent.click(screen.getByRole('button', { name: 'Speak lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
     fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
     await waitFor(() => expect(recognition!.start).toHaveBeenCalledOnce())
     recognition!.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'Class 7 science: photosynthesis completed.' } }] })
@@ -119,7 +188,7 @@ describe('ClassVoice teacher flow', () => {
     const confirmButton = screen.getByRole('button', { name: /Confirm & save lesson/ }) as HTMLButtonElement
     await waitFor(() => expect(confirmButton.disabled).toBe(false))
     fireEvent.click(confirmButton)
-    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Lesson update saved on this device.'))
+    await waitFor(() => expect(screen.getByText('Lesson update saved on this device.')).toBeTruthy())
 
     const database = await openLessonDatabase()
     const saved = (await getLessons(database)).find((lesson) => lesson.topics.some((topic) => topic.label === 'Photosynthesis lesson'))!
@@ -133,7 +202,7 @@ describe('ClassVoice teacher flow', () => {
     expect(screen.getByRole('button', { name: 'Confirm correction' })).toBeTruthy()
     expect((await getLessons(database)).find((lesson) => lesson.id === saved.id)?.topics[0].status).toBe('partial')
     fireEvent.click(screen.getByRole('button', { name: 'Confirm correction' }))
-    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Topic correction confirmed'))
+    await waitFor(() => expect(screen.getByText('Topic correction confirmed and recorded in history.')).toBeTruthy())
     const updated = (await getLessons(database)).find((lesson) => lesson.id === saved.id)!
     expect(updated.history[0]).toMatchObject({ kind: 'topic_corrected', before: 'partial', after: 'completed' })
     database.close()
@@ -154,7 +223,11 @@ describe('ClassVoice teacher flow', () => {
     const completionInput = screen.getByRole('textbox', { name: 'Task completion request' })
     fireEvent.change(completionInput, { target: { value: 'Mark diagrams complete for Class 7 science.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
-    expect(screen.getByRole('status').textContent).toContain('Review this one task')
+    expect(screen.getByText('One open task found')).toBeTruthy()
+    expect(screen.getByText('Lesson record')).toBeTruthy()
+    expect(screen.getByText(/Class 7 · Science · Lesson date/)).toBeTruthy()
+    expect(screen.getByText('Topics: Photosynthesis, Acids and bases, Light and shadows')).toBeTruthy()
+    expect(screen.getByText('Instruction: Continue diagrams next class')).toBeTruthy()
 
     const beforeConfirmationDb = await openLessonDatabase()
     const beforeConfirmation = (await getLessons(beforeConfirmationDb)).find((lesson) => lesson.id === 'demo-class-7-science')!
@@ -162,6 +235,9 @@ describe('ClassVoice teacher flow', () => {
     beforeConfirmationDb.close()
     expect(findTaskCompletionTarget([beforeConfirmation], 'Class 7', 'science', 'diagrams').status).toBe('matched')
 
+    fireEvent.click(screen.getByRole('radio', { name: 'Select Diagrams from Lesson record' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Review selected task' }))
+    expect(screen.getByText('REVIEW SELECTED TASK · Class 7 · Science')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Confirm completion' }))
     await waitFor(async () => {
       const database = await openLessonDatabase()
@@ -190,4 +266,574 @@ describe('ClassVoice teacher flow', () => {
     expect(within(pendingTopics).queryByText('Light and shadows')).toBeNull()
     expect(within(partialTopics).getByText('Light and shadows')).toBeTruthy()
   })
+
+  it('shows a clear zero-match state without changing any task or history', async () => {
+    render(<App />)
+    await openPending()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), {
+      target: { value: 'Mark unknown task complete for Class 7 science.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
+    expect(screen.getByText(/No open task exactly named/)).toBeTruthy()
+    expect(screen.queryByRole('group', { name: 'Matching open tasks' })).toBeNull()
+
+    const database = await openLessonDatabase()
+    const lesson = (await getLessons(database)).find((item) => item.id === 'demo-class-7-science')!
+    expect(lesson.tasks[0].status).toBe('open')
+    expect(lesson.history.filter((event) => event.kind === 'task_completed')).toHaveLength(0)
+    database.close()
+  })
+
+  it('requires selection and confirmation for one match, with cancellation leaving storage unchanged', async () => {
+    render(<App />)
+    await openPending()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), {
+      target: { value: 'Mark diagrams complete for Class 7 science.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
+    expect(screen.queryByRole('button', { name: 'Confirm completion' })).toBeNull()
+    expect((await readLessonRecords()).find((lesson) => lesson.id === 'demo-class-7-science')?.tasks[0].status).toBe('open')
+    fireEvent.click(screen.getByRole('radio', { name: 'Select Diagrams from Lesson record' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Review selected task' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel completion' }))
+
+    const database = await openLessonDatabase()
+    const lesson = (await getLessons(database)).find((item) => item.id === 'demo-class-7-science')!
+    expect(lesson.tasks[0].status).toBe('open')
+    expect(lesson.history.filter((event) => event.kind === 'task_completed')).toHaveLength(0)
+    database.close()
+  })
+
+  it('distinguishes duplicate task records and changes only the confirmed task ID', async () => {
+    render(<App />)
+    await waitForDemoSeed()
+    const originalDb = await openLessonDatabase()
+    const originalRecords = await getLessons(originalDb)
+    const original = originalRecords.find((item) => item.id === 'demo-class-7-science')!
+    originalDb.close()
+    await addDuplicateDemoTask(true)
+    const duplicateBefore = (await readLessonRecords()).find((item) => item.id === 'lesson-duplicate-diagrams')!
+    await openPending()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), {
+      target: { value: 'Mark diagrams complete for Class 7 science.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
+
+    const radios = screen.getAllByRole('radio')
+    expect(radios).toHaveLength(2)
+    expect(screen.getByText('Lesson record 1 of 2')).toBeTruthy()
+    expect(screen.getByText('Lesson record 2 of 2')).toBeTruthy()
+    expect(screen.getAllByText('Instruction: Continue diagrams next class')).toHaveLength(2)
+    expect(screen.getAllByText(/Lesson date/)).toHaveLength(2)
+    expect((await readLessonRecords()).find((lesson) => lesson.id === original.id)?.tasks[0].status).toBe('open')
+
+    fireEvent.click(radios[1])
+    fireEvent.click(screen.getByRole('button', { name: 'Review selected task' }))
+    expect(screen.getByText(/REVIEW SELECTED TASK/)).toBeTruthy()
+    const beforeConfirmDb = await openLessonDatabase()
+    expect((await getLessons(beforeConfirmDb)).filter((lesson) => lesson.tasks[0]?.label === 'Diagrams').every((lesson) => lesson.tasks[0].status === 'open')).toBe(true)
+    beforeConfirmDb.close()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm completion' }))
+    await waitFor(() => expect(screen.getByText('Task marked complete and recorded in history.')).toBeTruthy())
+    const database = await openLessonDatabase()
+    const records = (await getLessons(database)).filter((lesson) => lesson.tasks[0]?.label === 'Diagrams')
+    expect(records.find((lesson) => lesson.id === original.id)?.tasks[0].status).toBe('open')
+    const selected = records.find((lesson) => lesson.id === 'lesson-duplicate-diagrams')!
+    expect(selected.tasks[0].status).toBe('completed')
+    expect(selected.topics.find((topic) => topic.label === 'Diagrams')?.status).toBe('partial')
+    expect(selected.topics).toEqual(duplicateBefore.topics)
+    expect(selected.history.slice(1)).toEqual(duplicateBefore.history)
+    expect(records.flatMap((lesson) => lesson.history).filter((event) => event.kind === 'task_completed')).toHaveLength(1)
+    expect(records.find((lesson) => lesson.id === original.id)?.history).toEqual(original.history)
+    expect(records.find((lesson) => lesson.id === original.id)?.topics).toEqual(original.topics)
+    expect(selected.history.filter((event) => event.kind === 'task_completed')).toMatchObject([
+      { targetId: selected.tasks[0].id, before: 'open', after: 'completed' },
+    ])
+    database.close()
+  })
+
+  it('does not duplicate seeded sample records after remount', async () => {
+    const first = render(<App />)
+    await waitForDemoSeed()
+    const firstDb = await openLessonDatabase()
+    expect(await getLessons(firstDb)).toHaveLength(2)
+    firstDb.close()
+    first.unmount()
+
+    render(<App />)
+    await waitForDemoSeed()
+    const secondDb = await openLessonDatabase()
+    expect(await getLessons(secondDb)).toHaveLength(2)
+    secondDb.close()
+  })
+
+  it('clears pending results independently when class or subject changes, but retains them in the same context', async () => {
+    render(<App />)
+    await openPending()
+    const pendingInput = screen.getByRole('textbox', { name: 'Ask about pending work' })
+    fireEvent.change(pendingInput, { target: { value: 'What is pending for Class 7 science?' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Ask/ }))
+    await screen.findByText('Light and shadows')
+
+    fireEvent.change(screen.getByLabelText('Class'), { target: { value: 'Class 6' } })
+    expect(screen.queryByText('Light and shadows')).toBeNull()
+    fireEvent.change(screen.getByLabelText('Class'), { target: { value: 'Class 7' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Ask/ }))
+    await screen.findByText('Light and shadows')
+    fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'English' } })
+    expect(screen.queryByText('Light and shadows')).toBeNull()
+
+    fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'Science' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Ask/ }))
+    await screen.findByText('Light and shadows')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), {
+      target: { value: 'Mark diagrams complete for Class 7 science.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
+    expect(screen.getByText('One open task found')).toBeTruthy()
+    expect(screen.getByText('Light and shadows')).toBeTruthy()
+  })
+
+  it('discards a pending lookup that resolves after a newer class and subject query', async () => {
+    const resolvers: Array<(value: PendingWork) => void> = []
+    const pendingLookup = vi.fn(() => new Promise<PendingWork>((resolve) => resolvers.push(resolve)))
+    render(<App pendingLookup={pendingLookup} />)
+    await openPending()
+    const queryInput = screen.getByRole('textbox', { name: 'Ask about pending work' })
+    fireEvent.change(queryInput, { target: { value: 'What is pending for Class 7 science?' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Ask/ }))
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+
+    fireEvent.change(screen.getByLabelText('Class'), { target: { value: 'Class 6' } })
+    fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'English' } })
+    fireEvent.change(queryInput, { target: { value: 'What is pending for Class 6 English?' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Ask/ }))
+    await waitFor(() => expect(resolvers).toHaveLength(2))
+
+    await act(async () => {
+      resolvers[1]({ pendingTopics: [], partialTopics: [], openTasks: [] })
+      await Promise.resolve()
+    })
+    await act(async () => {
+      resolvers[0]({ pendingTopics: [], partialTopics: [{ lessonDate: '2026-11-29', label: 'Class A only' }], openTasks: [] })
+      await Promise.resolve()
+    })
+    expect(screen.queryByText('Class A only')).toBeNull()
+    expect(pendingLookup).toHaveBeenNthCalledWith(1, expect.any(Array), 'Class 7', 'science')
+    expect(pendingLookup).toHaveBeenNthCalledWith(2, expect.any(Array), 'Class 6', 'English')
+  })
+
+  it('clears cached results when a completion proposal switches context and reports not-found', async () => {
+    render(<App />)
+    await openPending()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Ask about pending work' }), {
+      target: { value: 'What is pending for Class 7 science?' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /^Ask/ }))
+    await screen.findByText('Light and shadows')
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), {
+      target: { value: 'Mark story reading complete for Class 6 English.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
+    expect(screen.getByText(/No open task exactly named/)).toBeTruthy()
+    expect(screen.queryByText('Light and shadows')).toBeNull()
+  })
+
+  it('keeps both pending voice controls behind consent and preserves text fallback on refusal or close', async () => {
+    render(<App />)
+    await openPending()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(recognitionInstances).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Keep typing' }))
+    expect(recognitionInstances).toHaveLength(0)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Ask about pending work' }), { target: { value: 'typed pending question' } })
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toBe('typed pending question')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(recognitionInstances).toHaveLength(0)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), { target: { value: 'typed completion request' } })
+    expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('typed completion request')
+  })
+
+  it('announces unsupported, denied, and locale-error fallback on the secondary voice controls', async () => {
+    render(<App />)
+    await openPending()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    expect(screen.getByText('Voice unavailable · type below')).toBeTruthy()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Ask about pending work' }), { target: { value: 'typed after unsupported' } })
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toBe('typed after unsupported')
+
+    installRecognitionMock()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    const denied = recognitionInstances[0]
+    expect(denied.start).toHaveBeenCalledOnce()
+    act(() => denied.onerror?.({ error: 'not-allowed' }))
+    expect(screen.getByText('Microphone denied · type below')).toBeTruthy()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), { target: { value: 'typed after denial' } })
+    expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('typed after denial')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    const localeError = recognitionInstances[1]
+    act(() => localeError.onerror?.({ error: 'language-not-supported' }))
+    expect(screen.getByText('Voice error · type below')).toBeTruthy()
+    expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('typed after denial')
+  })
+
+  it('falls back without constructing recognition when the selected locale is unavailable', async () => {
+    installRecognitionMock()
+    const Speech = (window as unknown as { SpeechRecognition: { available?: (options: { langs: string[]; processLocally: boolean }) => Promise<string> } }).SpeechRecognition
+    Speech.available = vi.fn().mockResolvedValue('unavailable')
+    render(<App />)
+    await openPending()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    await waitFor(() => expect(screen.getByText('Voice unavailable · type below')).toBeTruthy())
+    expect(Speech.available).toHaveBeenCalledWith({ langs: ['en-IN'], processLocally: false })
+    expect(recognitionInstances).toHaveLength(0)
+    expect(screen.getByRole('textbox', { name: 'Ask about pending work' })).toBeTruthy()
+  })
+
+  it('binds each recognition session to its target and locale and ignores late callbacks after switches', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await openPending()
+    const queryButton = screen.getByRole('button', { name: 'Voice input for pending-work question' })
+    expect(queryButton.tagName).toBe('BUTTON')
+    expect(queryButton.tabIndex).toBe(0)
+    fireEvent.click(queryButton)
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const querySession = recognitionInstances[0]
+    expect(querySession.lang).toBe('en-IN')
+    expect(queryButton.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText('Listening · select stop to finish')).toBeTruthy()
+    speechResult(querySession, 'unfinished question', false)
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toContain('unfinished question')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    const completionSession = recognitionInstances[1]
+    expect(querySession.stop).toHaveBeenCalledOnce()
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toBe('')
+    expect(screen.getAllByText('Stopped · text remains editable').length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: 'Voice input for task completion request' }).getAttribute('aria-pressed')).toBe('true')
+
+    act(() => {
+      querySession.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late old target' } }] })
+      querySession.onerror?.({ error: 'not-allowed' })
+      querySession.onend?.()
+    })
+    expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('')
+    expect(screen.getByRole('button', { name: 'Voice input for task completion request' }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText('Listening · select stop to finish')).toBeTruthy()
+
+    fireEvent.change(screen.getAllByLabelText('Voice language')[0], { target: { value: 'hi-IN' } })
+    expect(completionSession.stop).toHaveBeenCalledOnce()
+    expect(screen.getAllByText('Stopped · text remains editable').length).toBeGreaterThan(0)
+    act(() => {
+      completionSession.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late locale result' } }] })
+      completionSession.onerror?.({ error: 'audio-capture' })
+      completionSession.onend?.()
+    })
+    expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('')
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    expect(recognitionInstances[2].lang).toBe('hi-IN')
+
+    fireEvent.change(screen.getByLabelText('Class'), { target: { value: 'Class 6' } })
+    expect(recognitionInstances[2].stop).toHaveBeenCalledOnce()
+    act(() => {
+      recognitionInstances[2].onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late after context change' } }] })
+      recognitionInstances[2].onerror?.({ error: 'audio-capture' })
+      recognitionInstances[2].onend?.()
+    })
+    expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('')
+    expect(screen.getAllByText('Stopped · text remains editable').length).toBeGreaterThan(0)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    const subjectSession = recognitionInstances[3]
+    fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'English' } })
+    expect(subjectSession.stop).toHaveBeenCalledOnce()
+    act(() => {
+      subjectSession.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late after subject change' } }] })
+      subjectSession.onerror?.({ error: 'not-allowed' })
+      subjectSession.onend?.()
+    })
+    expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('')
+    expect(screen.getAllByText('Stopped · text remains editable').length).toBeGreaterThan(0)
+  })
+
+  it('discards interim text on stop and invalidates the session on view switch and unmount', async () => {
+    installRecognitionMock()
+    const view = render(<App />)
+    await openPending()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    speechResult(session, 'temporary words', false)
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toContain('temporary words')
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    expect(session.stop).toHaveBeenCalledOnce()
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toBe('')
+    expect(screen.getAllByText('Stopped · text remains editable').length).toBeGreaterThan(0)
+    speechResult(session, 'ignored after stop', true)
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toBe('')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    const second = recognitionInstances[1]
+    fireEvent.click(screen.getByRole('button', { name: /Lesson history/ }))
+    expect(second.stop).toHaveBeenCalledOnce()
+    act(() => second.onerror?.({ error: 'audio-capture' }))
+
+    fireEvent.click(screen.getByRole('button', { name: /Pending work/ }))
+    expect(screen.getByText('Stopped · text remains editable')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    const unmounted = recognitionInstances[2]
+    view.unmount()
+    expect(unmounted.stop).toHaveBeenCalledOnce()
+    act(() => {
+      unmounted.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'ignored after unmount' } }] })
+      unmounted.onerror?.({ error: 'not-allowed' })
+      unmounted.onend?.()
+    })
+    const records = await readLessonRecords()
+    expect(records).toHaveLength(2)
+  })
+
+  it('keeps speech-derived lesson data out of IndexedDB until confirmation', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await waitForDemoSeed()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    speechResult(session, 'Class 7 science: photosynthesis completed.', true)
+    const editor = screen.getByRole('textbox', { name: 'Lesson update text' }) as HTMLTextAreaElement
+    expect(editor.value).toContain('photosynthesis')
+    expect(await readLessonRecords()).toHaveLength(2)
+    fireEvent.click(screen.getByRole('button', { name: /Review update/ }))
+    expect(await readLessonRecords()).toHaveLength(2)
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & save lesson/ }))
+    await waitFor(() => expect(screen.getByText('Lesson update saved on this device.')).toBeTruthy())
+    expect(session.stop).toHaveBeenCalledOnce()
+    const saved = await readLessonRecords()
+    expect(saved).toHaveLength(3)
+    const created = saved.find((lesson) => lesson.topics.some((topic) => topic.label.toLowerCase().includes('photosynthesis')) && lesson.id !== 'demo-class-7-science')!
+    expect(created).toMatchObject({ className: 'Class 7', subject: 'science', topics: [{ label: 'photosynthesis', status: 'completed' }] })
+    expect(Object.keys(created)).not.toContain('transcript')
+    expect(created.history).toHaveLength(1)
+  })
+
+  it('stops an active speech session on confirmed completion and ignores its late callbacks', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await openPending()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Task completion request' }), { target: { value: 'Mark diagrams complete for Class 7 science.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Select Diagrams from Lesson record' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Review selected task' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const active = recognitionInstances[0]
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm completion' }))
+    await waitFor(() => expect(screen.getByText('Task marked complete and recorded in history.')).toBeTruthy())
+    expect(active.stop).toHaveBeenCalledOnce()
+    act(() => {
+      active.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late speech must not enter data' } }] })
+      active.onerror?.({ error: 'not-allowed' })
+      active.onend?.()
+    })
+    expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toBe('')
+    expect(screen.getByText('Stopped · text remains editable')).toBeTruthy()
+    const record = (await readLessonRecords()).find((lesson) => lesson.id === 'demo-class-7-science')!
+    expect(record.tasks[0].status).toBe('completed')
+    expect(record.history.filter((event) => event.kind === 'task_completed')).toHaveLength(1)
+    expect(JSON.stringify(record)).not.toContain('late speech must not enter data')
+  })
+  it('analyzes only typed and finalized lesson text when review is clicked before the interim render', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await waitForDemoSeed()
+    const editor = screen.getByRole('textbox', { name: 'Lesson update text' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'Class 7 science: ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    const finalized = { isFinal: true, 0: { transcript: 'photosynthesis completed' } }
+    const interim = { isFinal: false, 0: { transcript: 'invented interim topic pending' } }
+    act(() => {
+      session.onresult?.({ resultIndex: 0, results: [finalized] })
+      session.onresult?.({ resultIndex: 1, results: [finalized, interim] })
+      fireEvent.click(screen.getByRole('button', { name: /Review update/ }))
+    })
+    await screen.findByRole('textbox', { name: 'Topic 1' })
+    expect(editor.value).toBe('Class 7 science: photosynthesis completed')
+    expect(screen.queryByDisplayValue(/invented interim topic/)).toBeNull()
+    expect(await readLessonRecords()).toHaveLength(2)
+    act(() => session.onresult?.({ resultIndex: 1, results: [finalized, { isFinal: true, 0: { transcript: 'late result pending' } }] }))
+    expect(editor.value).toBe('Class 7 science: photosynthesis completed')
+    expect(screen.queryByDisplayValue(/late result/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & save lesson/ }))
+    await waitFor(() => expect(screen.getByText('Lesson update saved on this device.')).toBeTruthy())
+    const saved = await readLessonRecords()
+    expect(saved).toHaveLength(3)
+    const lesson = saved.find((entry) => entry.id !== 'demo-class-7-science' && entry.id !== 'demo-class-6-english')!
+    expect(lesson.topics.map((topic) => topic.label.toLowerCase())).toContain('photosynthesis')
+    expect(JSON.stringify(lesson).toLowerCase()).not.toContain('invented interim topic')
+    expect(JSON.stringify(lesson).toLowerCase()).not.toContain('late result')
+    expect(Object.keys(lesson)).not.toContain('transcript')
+  })
+
+  it('queries only typed and finalized pending-work text when Ask follows an interim callback immediately', async () => {
+    installRecognitionMock()
+    const pendingLookup = vi.fn(async (_entries: LessonEntry[], className: string, subject: string): Promise<PendingWork> => ({
+      pendingTopics: [{ lessonDate: '2026-11-29', label: className + ' ' + subject }], partialTopics: [], openTasks: [],
+    }))
+    render(<App pendingLookup={pendingLookup} />)
+    await openPending()
+    const editor = screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement
+    fireEvent.change(editor, { target: { value: 'What is pending for Class 7 ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    const finalized = { isFinal: true, 0: { transcript: 'science?' } }
+    const interim = { isFinal: false, 0: { transcript: 'Class 6 English?' } }
+    act(() => {
+      session.onresult?.({ resultIndex: 0, results: [finalized] })
+      session.onresult?.({ resultIndex: 1, results: [finalized, interim] })
+      fireEvent.click(screen.getByRole('button', { name: /^Ask/ }))
+    })
+    await waitFor(() => expect(pendingLookup).toHaveBeenCalledOnce())
+    expect(pendingLookup).toHaveBeenCalledWith(expect.any(Array), 'Class 7', 'science')
+    await screen.findByText('Class 7 science')
+    act(() => session.onresult?.({ resultIndex: 1, results: [finalized, { isFinal: true, 0: { transcript: 'Class 6 English' } }] }))
+    expect(editor.value).toBe('What is pending for Class 7 science?')
+    expect(screen.queryByText('Class 6 English')).toBeNull()
+    expect(await readLessonRecords()).toHaveLength(2)
+  })
+
+  it('proposes completion only from typed and finalized text before confirmation', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await openPending()
+    const editor = screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement
+    fireEvent.change(editor, { target: { value: 'Mark ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    const finalized = { isFinal: true, 0: { transcript: 'diagrams complete for Class 7 science' } }
+    const interim = { isFinal: false, 0: { transcript: 'Light and shadows' } }
+    act(() => {
+      session.onresult?.({ resultIndex: 0, results: [finalized] })
+      session.onresult?.({ resultIndex: 1, results: [finalized, interim] })
+      fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
+    })
+    await screen.findByText('One open task found')
+    expect(editor.value).toBe('Mark diagrams complete for Class 7 science')
+    expect(editor.value).not.toContain('Light and shadows')
+    expect(screen.getAllByText('Diagrams')).toHaveLength(2)
+    act(() => session.onresult?.({ resultIndex: 1, results: [finalized, { isFinal: true, 0: { transcript: 'different task complete' } }] }))
+    expect(editor.value).toBe('Mark diagrams complete for Class 7 science')
+    expect(screen.getByText('One open task found')).toBeTruthy()
+    const record = (await readLessonRecords()).find((entry) => entry.id === 'demo-class-7-science')!
+    expect(record.tasks[0].status).toBe('open')
+    expect(record.history.filter((event) => event.kind === 'task_completed')).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel task selection' }))
+    expect(await readLessonRecords()).toHaveLength(2)
+  })
+
+  it('replaces newer interim text and deduplicates final result identities but retains repeated spoken phrases', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await openPending()
+    const editor = screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement
+    fireEvent.change(editor, { target: { value: 'Class 7   ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    const firstFinal = { isFinal: true, 0: { transcript: 'science' } }
+    const repeatedFinal = { isFinal: true, 0: { transcript: 'science' } }
+    const interimOne = { isFinal: false, 0: { transcript: 'old interim' } }
+    const interimTwo = { isFinal: false, 0: { transcript: 'new interim' } }
+    act(() => {
+      session.onresult?.({ resultIndex: 0, results: [firstFinal] })
+      session.onresult?.({ resultIndex: 0, results: [firstFinal] })
+      session.onresult?.({ resultIndex: 1, results: [firstFinal, repeatedFinal] })
+      session.onresult?.({ resultIndex: 1, results: [firstFinal, repeatedFinal] })
+      session.onresult?.({ resultIndex: 2, results: [firstFinal, repeatedFinal, interimOne] })
+      session.onresult?.({ resultIndex: 2, results: [firstFinal, repeatedFinal, interimTwo] })
+    })
+    expect(editor.value).toBe('Class 7 science science new interim')
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    expect(editor.value).toBe('Class 7 science science')
+    act(() => session.onresult?.({ resultIndex: 2, results: [firstFinal, repeatedFinal, { isFinal: true, 0: { transcript: 'late phrase' } }] }))
+    expect(editor.value).toBe('Class 7 science science')
+  })
+
+  it('restores finalized text with one boundary space on stop and target switch, and trims empty boundaries', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await openPending()
+    const query = screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement
+    const completion = screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement
+    fireEvent.change(query, { target: { value: 'Class 7 ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const first = recognitionInstances[0]
+    act(() => {
+      first.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: ' science ' } }] })
+      first.onresult?.({ resultIndex: 1, results: [{ isFinal: true, 0: { transcript: ' science ' } }, { isFinal: false, 0: { transcript: 'discard this' } }] })
+      fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    })
+    expect(query.value).toBe('Class 7 science')
+    const second = recognitionInstances[1]
+    fireEvent.change(completion, { target: { value: 'typed base   ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    const third = recognitionInstances[2]
+    act(() => third.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'discard interim' } }] }))
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
+    expect(completion.value).toBe('typed base')
+    act(() => {
+      first.onresult?.({ resultIndex: 1, results: [{ isFinal: true, 0: { transcript: ' science ' } }, { isFinal: true, 0: { transcript: 'late' } }] })
+      first.onerror?.({ error: 'audio-capture' })
+      first.onend?.()
+      third.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late' } }] })
+    })
+    expect(query.value).toBe('Class 7 science')
+    expect(completion.value).toBe('typed base')
+    expect(second.stop).toHaveBeenCalledOnce()
+  })
+
+  it('joins base and finalized speech with a single trimmed boundary space', () => {
+    expect(joinSpeechText('Class 7', 'science')).toBe('Class 7 science')
+    expect(joinSpeechText('Class 7   ', ' science')).toBe('Class 7 science')
+    expect(joinSpeechText('Class  7', 'science  completed')).toBe('Class  7 science  completed')
+    expect(joinSpeechText('', 'science')).toBe('science')
+    expect(joinSpeechText('   ', ' science ')).toBe('science')
+    expect(joinSpeechText('Class 7   ', '')).toBe('Class 7')
+    expect(joinSpeechText('Class 7', '   ')).toBe('Class 7')
+    expect(joinSpeechText('   ', '   ')).toBe('')
+  })
+
+  it('leaves IndexedDB unchanged when an interim-only lesson draft is discarded', async () => {
+    installRecognitionMock()
+    render(<App />)
+    await waitForDemoSeed()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Lesson update text' }), { target: { value: 'Class 7 science: ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    act(() => {
+      session.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'transient interim material' } }] })
+      fireEvent.click(screen.getByRole('button', { name: /Review update/ }))
+    })
+    expect(screen.queryByDisplayValue(/transient interim/)).toBeNull()
+    expect(await readLessonRecords()).toHaveLength(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }))
+    expect(await readLessonRecords()).toHaveLength(2)
+  })
+
 })

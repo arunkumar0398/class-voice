@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyTopicCorrection, completeTask, findTaskCompletionTarget, getPendingWork, newLesson } from './workflow'
+import { applyTopicCorrection, completeTask, findTaskCompletionCandidates, findTaskCompletionTarget, getPendingWork, newLesson } from './workflow'
 import type { LessonEntry } from './types'
 
 const entry = (overrides: Partial<LessonEntry> = {}): LessonEntry => ({
@@ -38,11 +38,37 @@ describe('lesson workflow', () => {
     })
   })
 
-  it('matches one exact open task and reports zero, multiple, or topic collisions as ambiguous', () => {
+  it('matches one exact open task and reports zero or multiple task matches accurately', () => {
     expect(findTaskCompletionTarget([entry()], 'Class 7', 'science', 'diagrams').status).toBe('matched')
     expect(findTaskCompletionTarget([entry()], 'Class 7', 'science', 'other').status).toBe('not_found')
     expect(findTaskCompletionTarget([entry(), entry({ id: 'lesson-2', tasks: [{ id: 'task-2', label: 'diagrams', instruction: 'draw', status: 'open' }] })], 'Class 7', 'science', 'diagrams').status).toBe('ambiguous')
-    expect(findTaskCompletionTarget([entry({ topics: [{ id: 'topic-3', label: 'diagrams', status: 'partial' }] })], 'Class 7', 'science', 'diagrams').status).toBe('ambiguous')
+    expect(findTaskCompletionTarget([entry({ topics: [{ id: 'topic-3', label: 'diagrams', status: 'partial' }] })], 'Class 7', 'science', 'diagrams').status).toBe('matched')
+  })
+
+  it('returns only open task candidates and ignores same-label topics', () => {
+    const result = findTaskCompletionCandidates([
+      entry({ topics: [{ id: 'topic-same', label: 'diagrams', status: 'partial' }] }),
+      entry({ id: 'lesson-2', tasks: [{ id: 'task-2', label: 'Diagrams', instruction: 'review the chart', status: 'open' }] }),
+      entry({ id: 'lesson-3', tasks: [{ id: 'task-3', label: 'Diagrams', instruction: 'finished', status: 'completed' }] }),
+      entry({ id: 'lesson-4', className: 'Class 8' }),
+    ], 'Class 7', 'science', 'Diagrams')
+
+    expect(result.map(({ lessonId, taskId }) => ({ lessonId, taskId }))).toEqual([
+      { lessonId: 'lesson-1', taskId: 'task-1' },
+      { lessonId: 'lesson-2', taskId: 'task-2' },
+    ])
+    expect(findTaskCompletionTarget([
+      entry({ topics: [{ id: 'topic-same', label: 'diagrams', status: 'partial' }] }),
+    ], 'Class 7', 'science', 'diagrams').status).toBe('matched')
+  })
+
+  it('gives identical-date and identical-instruction candidates a stable visible record label', () => {
+    const duplicate = entry({ id: 'lesson-2', tasks: [{ id: 'task-2', label: 'diagrams', instruction: 'continue diagrams next class', status: 'open' }] })
+    const candidates = findTaskCompletionCandidates([duplicate, entry()], 'Class 7', 'science', 'diagrams')
+
+    expect(candidates.map((candidate) => candidate.lessonDate)).toEqual(['2026-11-29', '2026-11-29'])
+    expect(candidates.map((candidate) => candidate.instruction)).toEqual(['continue diagrams next class', 'continue diagrams next class'])
+    expect(candidates.map((candidate) => candidate.recordLabel)).toEqual(['Lesson record 1 of 2', 'Lesson record 2 of 2'])
   })
 
   it('preserves the prior confirmed topic status in history when corrected', () => {

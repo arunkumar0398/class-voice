@@ -27,14 +27,51 @@ export type TaskTargetResult =
   | { status: 'not_found' }
   | { status: 'ambiguous' }
 
-export function findTaskCompletionTarget(entries: LessonEntry[], className: string, subject: string, taskLabel: string): TaskTargetResult {
-  const scoped = entries.filter((entry) => normalized(entry.className) === normalized(className) && normalized(entry.subject) === normalized(subject))
+export type TaskCompletionCandidate = {
+  lessonId: string
+  taskId: string
+  label: string
+  instruction: string
+  className: string
+  subject: string
+  lessonDate: string
+  topicContext: string[]
+  recordedAt: string | null
+  recordLabel: string
+}
+
+export function findTaskCompletionCandidates(entries: LessonEntry[], className: string, subject: string, taskLabel: string): TaskCompletionCandidate[] {
   const target = normalized(taskLabel)
-  const taskMatches = scoped.flatMap((entry) => entry.tasks.filter((task) => task.status === 'open' && normalized(task.label) === target).map((task) => ({ lessonId: entry.id, taskId: task.id })))
-  const topicCollision = scoped.some((entry) => entry.topics.some((topic) => normalized(topic.label) === target))
-  if (topicCollision || taskMatches.length > 1) return { status: 'ambiguous' }
+  const matches = entries
+    .filter((entry) => normalized(entry.className) === normalized(className) && normalized(entry.subject) === normalized(subject))
+    .flatMap((entry) => {
+      const createdAt = entry.history.find((event) => event.kind === 'lesson_created')?.at ?? null
+      return entry.tasks
+        .filter((task) => task.status === 'open' && normalized(task.label) === target)
+        .map((task) => ({
+          lessonId: entry.id, taskId: task.id, label: task.label, instruction: task.instruction,
+          className: entry.className, subject: entry.subject, lessonDate: entry.date,
+          topicContext: entry.topics.map((topic) => topic.label), recordedAt: createdAt,
+        }))
+    })
+    .sort((a, b) => a.lessonDate.localeCompare(b.lessonDate)
+      || (a.recordedAt ?? '').localeCompare(b.recordedAt ?? '')
+      || a.lessonId.localeCompare(b.lessonId)
+      || a.taskId.localeCompare(b.taskId)
+      || a.topicContext.join('|').localeCompare(b.topicContext.join('|'))
+      || a.instruction.localeCompare(b.instruction))
+
+  return matches.map((candidate, index) => ({
+    ...candidate,
+    recordLabel: matches.length > 1 ? `Lesson record ${index + 1} of ${matches.length}` : 'Lesson record',
+  }))
+}
+
+export function findTaskCompletionTarget(entries: LessonEntry[], className: string, subject: string, taskLabel: string): TaskTargetResult {
+  const taskMatches = findTaskCompletionCandidates(entries, className, subject, taskLabel)
+  if (taskMatches.length > 1) return { status: 'ambiguous' }
   if (!taskMatches.length) return { status: 'not_found' }
-  return { status: 'matched', ...taskMatches[0] }
+  return { status: 'matched', lessonId: taskMatches[0].lessonId, taskId: taskMatches[0].taskId }
 }
 
 export function completeTask(entry: LessonEntry, taskId: string, at: string, eventId: string): LessonEntry {
