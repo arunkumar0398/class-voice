@@ -19,6 +19,10 @@ type SpeechWindow = Window & { SpeechRecognition?: new () => SpeechRecognitionLi
 type View = 'log' | 'pending' | 'history'
 type CompletionProposal = { lessonId: string; taskId: string; label: string; instruction: string }
 type CorrectionProposal = { lessonId: string; topicId: string; label: string; before: TopicStatus; after: TopicStatus }
+type ReviewDraft = Omit<ParseResult, 'topics' | 'tasks'> & {
+  topics: Array<ParsedTopic & { draftId: string }>
+  tasks: Array<ParsedTask & { draftId: string }>
+}
 
 const today = () => {
   const date = new Date()
@@ -58,7 +62,7 @@ export default function App() {
   const [lessonText, setLessonText] = useState('')
   const [queryText, setQueryText] = useState('')
   const [completeText, setCompleteText] = useState('')
-  const [draft, setDraft] = useState<ParseResult | null>(null)
+  const [draft, setDraft] = useState<ReviewDraft | null>(null)
   const [queryResult, setQueryResult] = useState<ReturnType<typeof getPendingWork> | null>(null)
   const [completion, setCompletion] = useState<CompletionProposal | null>(null)
   const [topicCorrection, setTopicCorrection] = useState<CorrectionProposal | null>(null)
@@ -100,6 +104,7 @@ export default function App() {
     try {
       await putLesson(db, updated)
       setEntries((current) => [updated, ...current.filter((entry) => entry.id !== updated.id)])
+      setQueryResult(null)
       return true
     } catch {
       setNotice('The change could not be saved locally. Please try again.')
@@ -156,7 +161,11 @@ export default function App() {
     const result = parseInput(lessonText)
     if (result.className) setClassName(result.className)
     if (result.subject) setSubject(result.subject)
-    setDraft(result)
+    setDraft({
+      ...result,
+      topics: result.topics.map((topic) => ({ ...topic, draftId: uid() })),
+      tasks: result.tasks.map((task) => ({ ...task, draftId: uid() })),
+    })
     setQueryResult(null)
     setCompletion(null)
     setNotice(result.intent === 'lesson' ? 'Review each topic and task, then confirm to save.' : result.message || 'Choose a supported lesson update to continue.')
@@ -175,8 +184,8 @@ export default function App() {
     if (![...draft.topics, ...draft.tasks].some((item) => item.label.trim())) { setNotice('Add at least one topic or next-class task before saving.'); return }
     const created = newLesson({
       className: className.trim(), subject: subject.trim(), date: lessonDate,
-      topics: draft.topics.filter((topic) => topic.label.trim()),
-      tasks: draft.tasks.filter((task) => task.label.trim()),
+      topics: draft.topics.filter((topic) => topic.label.trim()).map(({ label, status }) => ({ label, status })),
+      tasks: draft.tasks.filter((task) => task.label.trim()).map(({ label, instruction }) => ({ label, instruction })),
     })
     if (await persist(created)) {
       setDraft(null)
@@ -318,8 +327,8 @@ export default function App() {
               <p className="helper">Edit anything that needs a correction. Nothing is saved until you confirm.</p>
               <div className="context-row"><label>Class<input value={className} onChange={(event) => { setClassName(event.target.value); setQueryResult(null); setCompletion(null); setTopicCorrection(null) }} /></label><label>Subject<input value={subject} onChange={(event) => { setSubject(event.target.value); setQueryResult(null); setCompletion(null); setTopicCorrection(null) }} /></label><label>Date<input type="date" value={lessonDate} onChange={(event) => setLessonDate(event.target.value)} /></label></div>
               {draft.intent === 'lesson' ? <>
-                {draft.topics.length > 0 && <div className="review-group"><h3>Lesson topics <span>· {draft.topics.length}</span></h3>{draft.topics.map((topic, index) => <div className="editable-row" key={`${topic.label}-${index}`}><span className={`status-marker ${topic.status}`} /><input aria-label={`Topic ${index + 1}`} value={topic.label} onChange={(event) => updateTopic(index, { label: event.target.value })} /><select aria-label={`Status for ${topic.label}`} value={topic.status} onChange={(event) => updateTopic(index, { status: event.target.value as TopicStatus })}>{Object.entries(statusLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><button className="remove-button" aria-label={`Remove ${topic.label}`} onClick={() => setDraft((current) => current ? { ...current, topics: current.topics.filter((_, i) => i !== index) } : null)}>×</button></div>)}</div>}
-                {draft.tasks.length > 0 && <div className="review-group"><h3>Next-class tasks <span>· {draft.tasks.length}</span></h3>{draft.tasks.map((task, index) => <div className="editable-row task-row" key={`${task.label}-${index}`}><span className="task-marker">↗</span><input aria-label={`Task ${index + 1}`} value={task.label} onChange={(event) => updateTask(index, { label: event.target.value })} /><input aria-label={`Task instruction ${index + 1}`} value={task.instruction} onChange={(event) => updateTask(index, { instruction: event.target.value })} /><button className="remove-button" aria-label={`Remove task ${task.label}`} onClick={() => setDraft((current) => current ? { ...current, tasks: current.tasks.filter((_, i) => i !== index) } : null)}>×</button></div>)}</div>}
+                {draft.topics.length > 0 && <div className="review-group"><h3>Lesson topics <span>· {draft.topics.length}</span></h3>{draft.topics.map((topic, index) => <div className="editable-row" key={topic.draftId}><span className={`status-marker ${topic.status}`} /><input aria-label={`Topic ${index + 1}`} value={topic.label} onChange={(event) => updateTopic(index, { label: event.target.value })} /><select aria-label={`Status for ${topic.label}`} value={topic.status} onChange={(event) => updateTopic(index, { status: event.target.value as TopicStatus })}>{Object.entries(statusLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><button className="remove-button" aria-label={`Remove ${topic.label}`} onClick={() => setDraft((current) => current ? { ...current, topics: current.topics.filter((_, i) => i !== index) } : null)}>×</button></div>)}</div>}
+                {draft.tasks.length > 0 && <div className="review-group"><h3>Next-class tasks <span>· {draft.tasks.length}</span></h3>{draft.tasks.map((task, index) => <div className="editable-row task-row" key={task.draftId}><span className="task-marker">↗</span><input aria-label={`Task ${index + 1}`} value={task.label} onChange={(event) => updateTask(index, { label: event.target.value })} /><input aria-label={`Task instruction ${index + 1}`} value={task.instruction} onChange={(event) => updateTask(index, { instruction: event.target.value })} /><button className="remove-button" aria-label={`Remove task ${task.label}`} onClick={() => setDraft((current) => current ? { ...current, tasks: current.tasks.filter((_, i) => i !== index) } : null)}>×</button></div>)}</div>}
                 <button className="button-primary confirm-button" onClick={confirmLesson} disabled={!db}>Confirm & save lesson <span>✓</span></button>
               </> : <div className="empty-explain">This text did not produce a lesson update. Edit it and try again.</div>}
             </section>}

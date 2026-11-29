@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import App from './App'
 import { getLessons, openLessonDatabase } from './storage/indexedDb'
 import { findTaskCompletionTarget } from './domain/workflow'
@@ -22,6 +22,42 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
 describe('ClassVoice teacher flow', () => {
+  it('keeps the topic label input focused while editing one character at a time', () => {
+    render(<App />)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Lesson update text' }), {
+      target: { value: 'Class 7 science: photosynthesis completed, continue diagrams next class.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Review update/ }))
+
+    let topicInput = screen.getByRole('textbox', { name: 'Topic 1' }) as HTMLInputElement
+    topicInput.focus()
+    for (const character of ' updated') {
+      fireEvent.change(topicInput, { target: { value: `${topicInput.value}${character}` } })
+      topicInput = screen.getByRole('textbox', { name: 'Topic 1' }) as HTMLInputElement
+      expect(document.activeElement).toBe(topicInput)
+    }
+
+    expect(topicInput.value).toBe('photosynthesis updated')
+  })
+
+  it('keeps the task label input focused while editing one character at a time', () => {
+    render(<App />)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Lesson update text' }), {
+      target: { value: 'Class 7 science: photosynthesis completed, continue diagrams next class.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Review update/ }))
+
+    let taskInput = screen.getByRole('textbox', { name: 'Task 1' }) as HTMLInputElement
+    taskInput.focus()
+    for (const character of ' updated') {
+      fireEvent.change(taskInput, { target: { value: `${taskInput.value}${character}` } })
+      taskInput = screen.getByRole('textbox', { name: 'Task 1' }) as HTMLInputElement
+      expect(document.activeElement).toBe(taskInput)
+    }
+
+    expect(taskInput.value).toBe('diagrams updated')
+  })
+
   it('keeps text entry usable when speech is unsupported or the teacher declines consent', async () => {
     render(<App />)
     fireEvent.click(screen.getByRole('button', { name: 'Speak lesson update' }))
@@ -90,6 +126,7 @@ describe('ClassVoice teacher flow', () => {
     expect(saved.date).toBe('2026-11-28')
     expect(saved.topics.find((topic) => topic.label === 'Photosynthesis lesson')?.status).toBe('partial')
     expect(JSON.stringify(saved)).not.toMatch(/transcript|audio|student/i)
+    expect(JSON.stringify(saved)).not.toContain('draftId')
 
     fireEvent.click(screen.getByRole('button', { name: /Lesson history/ }))
     fireEvent.change(screen.getByRole('combobox', { name: 'Correct status for Photosynthesis lesson' }), { target: { value: 'completed' } })
@@ -102,26 +139,55 @@ describe('ClassVoice teacher flow', () => {
     database.close()
   })
 
-  it('proposes one exact task without mutation, then changes it only after teacher confirmation', async () => {
+  it('refreshes pending groups after confirmed task completion and topic correction', async () => {
     render(<App />)
+    await waitFor(() => expect(document.querySelector('#class-options option[value="Class 7"]')).toBeTruthy())
     fireEvent.click(screen.getByRole('button', { name: /Pending work/ }))
     fireEvent.change(screen.getByRole('combobox', { name: 'Class' }), { target: { value: 'Class 7' } })
     fireEvent.change(screen.getByRole('combobox', { name: 'Subject' }), { target: { value: 'Science' } })
-    await waitFor(() => expect(screen.getByRole('button', { name: /Pending work 3/ })).toBeTruthy())
-    const database = await openLessonDatabase()
-    const before = (await getLessons(database)).find((lesson) => lesson.id === 'demo-class-7-science')!
-    expect(before.tasks[0]).toMatchObject({ label: 'Diagrams', status: 'open' })
-    expect(findTaskCompletionTarget([before], 'Class 7', 'science', 'diagrams').status).toBe('matched')
+    const queryInput = screen.getByRole('textbox', { name: 'Ask about pending work' })
+    fireEvent.change(queryInput, { target: { value: 'What is pending for Class 7 science?' } })
+    fireEvent.click(screen.getByRole('button', { name: /Ask/ }))
+    const openTasks = screen.getByRole('heading', { name: 'Next-class tasks' }).closest('section') as HTMLElement
+    expect(within(openTasks).getByText('Diagrams')).toBeTruthy()
+
     const completionInput = screen.getByRole('textbox', { name: 'Task completion request' })
     fireEvent.change(completionInput, { target: { value: 'Mark diagrams complete for Class 7 science.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Find task' }))
     expect(screen.getByRole('status').textContent).toContain('Review this one task')
-    expect(before.tasks[0].status).toBe('open')
+
+    const beforeConfirmationDb = await openLessonDatabase()
+    const beforeConfirmation = (await getLessons(beforeConfirmationDb)).find((lesson) => lesson.id === 'demo-class-7-science')!
+    expect(beforeConfirmation.tasks[0]).toMatchObject({ label: 'Diagrams', status: 'open' })
+    beforeConfirmationDb.close()
+    expect(findTaskCompletionTarget([beforeConfirmation], 'Class 7', 'science', 'diagrams').status).toBe('matched')
+
     fireEvent.click(screen.getByRole('button', { name: 'Confirm completion' }))
     await waitFor(async () => {
+      const database = await openLessonDatabase()
       const after = (await getLessons(database)).find((lesson) => lesson.id === 'demo-class-7-science')!
       expect(after.tasks[0].status).toBe('completed')
+      expect(after.history[0]).toMatchObject({ kind: 'task_completed', before: 'open', after: 'completed' })
+      database.close()
     })
-    database.close()
+    expect(within(openTasks).queryByText('Diagrams')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /Ask/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Lesson history/ }))
+    fireEvent.change(screen.getByRole('combobox', { name: 'Correct status for Light and shadows' }), { target: { value: 'partial' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm correction' }))
+    await waitFor(async () => {
+      const database = await openLessonDatabase()
+      const updated = (await getLessons(database)).find((lesson) => lesson.id === 'demo-class-7-science')!
+      expect(updated.topics.find((topic) => topic.label === 'Light and shadows')?.status).toBe('partial')
+      expect(updated.history[0]).toMatchObject({ kind: 'topic_corrected', before: 'pending', after: 'partial' })
+      database.close()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Pending work/ }))
+    const pendingTopics = screen.getByRole('heading', { name: 'Pending topics' }).closest('section') as HTMLElement
+    const partialTopics = screen.getByRole('heading', { name: 'Partly done' }).closest('section') as HTMLElement
+    expect(within(pendingTopics).queryByText('Light and shadows')).toBeNull()
+    expect(within(partialTopics).getByText('Light and shadows')).toBeTruthy()
   })
 })
