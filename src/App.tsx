@@ -26,6 +26,7 @@ type SpeechSession = {
   invalidated: boolean
   baseText: string
   finalText: string
+  finalResultIndexes: Set<number>
   interimText: string
 }
 type PendingLookup = (entries: LessonEntry[], className: string, subject: string) => Promise<PendingWork>
@@ -42,6 +43,14 @@ const today = () => {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 const uid = () => crypto.randomUUID()
+
+// Exported for focused boundary-spacing regression tests.
+// eslint-disable-next-line react-refresh/only-export-components
+export function joinSpeechText(baseText: string, finalizedText: string): string {
+  const base = baseText.trimEnd()
+  const finalized = finalizedText.trim()
+  return base && finalized ? `${base} ${finalized}` : base || finalized
+}
 
 function sampleLessons(): LessonEntry[] {
   return [
@@ -86,6 +95,7 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
   const [notice, setNotice] = useState('')
   const [speechStates, setSpeechStates] = useState<Record<SpeechTarget, SpeechUiState>>({ lesson: 'ready', query: 'ready', completion: 'ready' })
   const [locale, setLocale] = useState<'en-IN' | 'hi-IN'>('en-IN')
+  const inputTextRef = useRef<Record<SpeechTarget, string>>({ lesson: '', query: '', completion: '' })
   const [consented, setConsented] = useState(false)
   const [showConsent, setShowConsent] = useState(false)
   const [pendingConsentTarget, setPendingConsentTarget] = useState<SpeechTarget>('lesson')
@@ -136,22 +146,32 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
     ? queryResult.result : null
 
   function setSpeechText(target: SpeechTarget, text: string) {
+    inputTextRef.current[target] = text
     if (target === 'lesson') setLessonText(text)
     else if (target === 'query') setQueryText(text)
     else setCompleteText(text)
+  }
+
+  function captureAndStopInput(target: SpeechTarget): string {
+    const session = speechSessionRef.current
+    const captured = session?.target === target
+      ? joinSpeechText(session.baseText, session.finalText)
+      : inputTextRef.current[target]
+    invalidateSpeechSession()
+    return captured
   }
 
   function setSpeechTargetStatus(target: SpeechTarget, status: SpeechUiState) {
     setSpeechStates((current) => ({ ...current, [target]: status }))
   }
 
-  function invalidateSpeechSession(restoreInterim = true) {
+  function invalidateSpeechSession() {
     speechAttemptRef.current += 1
     const session = speechSessionRef.current
     if (!session) return
     session.invalidated = true
     speechSessionRef.current = null
-    if (restoreInterim && session.interimText) setSpeechText(session.target, `${session.baseText}${session.finalText}`)
+    setSpeechText(session.target, joinSpeechText(session.baseText, session.finalText))
     session.interimText = ''
     setSpeechTargetStatus(session.target, 'stopped')
     try { session.recognition.stop() } catch { /* Already stopped by the browser. */ }
@@ -236,10 +256,10 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
       recognition.lang = capturedLocale
       recognition.continuous = false
       recognition.interimResults = true
-      const currentText = target === 'lesson' ? lessonText : target === 'query' ? queryText : completeText
+      const currentText = inputTextRef.current[target]
       const activeSession: SpeechSession = {
         target, locale: capturedLocale, recognition, invalidated: false,
-        baseText: currentText, finalText: '', interimText: '',
+        baseText: currentText, finalText: '', finalResultIndexes: new Set(), interimText: '',
       }
       session = activeSession
       speechSessionRef.current = activeSession
@@ -252,17 +272,19 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
           const phrase = result[0]?.transcript?.trim()
           if (!phrase) continue
           if (result.isFinal) {
-            activeSession.finalText = `${activeSession.finalText}${activeSession.finalText ? ' ' : ''}${phrase}`
+            if (activeSession.finalResultIndexes.has(index)) continue
+            activeSession.finalResultIndexes.add(index)
+            activeSession.finalText = joinSpeechText(activeSession.finalText, phrase)
             activeSession.interimText = ''
           } else activeSession.interimText = phrase
         }
-        setSpeechText(target, `${activeSession.baseText}${activeSession.baseText && (activeSession.finalText || activeSession.interimText) ? ' ' : ''}${activeSession.finalText}${activeSession.finalText && activeSession.interimText ? ' ' : ''}${activeSession.interimText}`)
+        setSpeechText(target, joinSpeechText(joinSpeechText(activeSession.baseText, activeSession.finalText), activeSession.interimText))
       }
       recognition.onerror = (event) => {
         if (activeSession.invalidated || speechSessionRef.current !== activeSession) return
         activeSession.invalidated = true
         speechSessionRef.current = null
-        if (activeSession.interimText) setSpeechText(target, `${activeSession.baseText}${activeSession.finalText ? ` ${activeSession.finalText}` : ''}`)
+        setSpeechText(target, joinSpeechText(activeSession.baseText, activeSession.finalText))
         activeSession.interimText = ''
         const denied = event.error === 'not-allowed' || event.error === 'service-not-allowed'
         setSpeechTargetStatus(target, denied ? 'permission-denied' : 'error')
@@ -276,7 +298,7 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
         if (activeSession.invalidated || speechSessionRef.current !== activeSession) return
         activeSession.invalidated = true
         speechSessionRef.current = null
-        if (activeSession.interimText) setSpeechText(target, `${activeSession.baseText}${activeSession.finalText ? ` ${activeSession.finalText}` : ''}`)
+        setSpeechText(target, joinSpeechText(activeSession.baseText, activeSession.finalText))
         activeSession.interimText = ''
         setSpeechTargetStatus(target, activeSession.finalText ? 'recognized' : 'stopped')
       }
@@ -295,8 +317,8 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
   }
 
   function analyzeLesson() {
-    invalidateSpeechSession()
-    const result = parseInput(lessonText)
+    const input = captureAndStopInput('lesson')
+    const result = parseInput(input)
     updateContext(result.className || className, result.subject || subject)
     setDraft({
       ...result,
@@ -328,14 +350,15 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
     })
     if (await persist(created)) {
       setDraft(null)
-      setLessonText('')
+      setSpeechText('lesson', '')
       setLessonDate(today())
       setNotice('Lesson update saved on this device.')
     }
   }
 
-  async function runPendingQuery(input: string, allowSelectedContext = false) {
-    invalidateSpeechSession()
+  async function runPendingQuery(allowSelectedContext = false) {
+    const captured = captureAndStopInput('query')
+    const input = captured || (allowSelectedContext ? 'What is pending?' : '')
     const result = parseInput(input)
     if (result.intent !== 'pending_query') { setNotice('Try: “What is pending for Class 7 science?”'); return }
     if ((!result.className || !result.subject) && !allowSelectedContext) {
@@ -366,8 +389,9 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
     }
   }
 
-  function proposeCompletion(input: string, allowSelectedContext = false) {
-    invalidateSpeechSession()
+  function proposeCompletion(allowSelectedContext = false, fallbackInput = '') {
+    const captured = captureAndStopInput('completion')
+    const input = captured || fallbackInput
     const result = parseInput(input)
     setCompletionCandidates(null)
     setSelectedCandidateId('')
@@ -423,7 +447,7 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
       setCompletionCandidates(null)
       setSelectedCandidateId('')
       setSelectedCompletion(null)
-      setCompleteText('')
+      setSpeechText('completion', '')
       setNotice('Task marked complete and recorded in history.')
     }
   }
@@ -491,7 +515,7 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
               <div className="voice-row"><button className={`mic-button ${speechStates.lesson === 'listening' ? 'is-listening' : ''}`} onClick={() => requestRecognition('lesson')} aria-label="Voice input for lesson update" aria-pressed={speechStates.lesson === 'listening'}>{speechStates.lesson === 'listening' ? '◼ Stop' : '🎙 Speak'}</button><div className="voice-copy"><span className={`voice-status status-${speechStates.lesson}`} role="status" aria-live="polite"><i />{speechMessage[speechStates.lesson]}</span><small>Try: “Photosynthesis completed, acids and bases partly done…”</small></div><label className="locale-select">Voice language<select aria-label="Voice language" value={locale} onChange={(event) => { invalidateSpeechSession(); setLocale(event.target.value as 'en-IN' | 'hi-IN') }}><option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option></select></label></div>
               <p className="helper">Locale availability depends on the browser. You can always type instead.</p>
               <div className="or-divider"><span>OR TYPE YOUR UPDATE</span></div>
-              <textarea className="entry-box" value={lessonText} onChange={(event) => { invalidateSpeechSession(); setLessonText(event.target.value) }} placeholder="e.g. Class 7 science: photosynthesis completed, acids and bases partly done, continue diagrams next class." rows={3} aria-label="Lesson update text" />
+              <textarea className="entry-box" value={lessonText} onChange={(event) => { invalidateSpeechSession(); setSpeechText('lesson', event.target.value) }} placeholder="e.g. Class 7 science: photosynthesis completed, acids and bases partly done, continue diagrams next class." rows={3} aria-label="Lesson update text" />
               <div className="capture-footer"><span><span className="keyboard-icon">⌨</span> Your words stay yours. Review before saving.</span><button className="button-primary" onClick={analyzeLesson} disabled={!lessonText.trim()}>Review update <span>→</span></button></div>
             </section>
 
@@ -508,13 +532,13 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
           </>}
 
           {view === 'pending' && <>
-            <section className="card pending-controls"><div><span className="eyebrow">OPEN WORK</span><h2>What still needs attention?</h2><p className="helper">Ask by voice or type a question. Results stay separate by kind.</p></div><div className="query-row"><input value={queryText} onChange={(event) => { invalidateSpeechSession(); setQueryText(event.target.value) }} placeholder={`What is pending for ${className} ${subject.toLowerCase()}?`} aria-label="Ask about pending work" /><button className={`speech-mini ${speechStates.query === 'listening' ? 'is-listening' : ''}`} onClick={() => requestRecognition('query')} aria-label="Voice input for pending-work question" aria-pressed={speechStates.query === 'listening'}>{speechStates.query === 'listening' ? '◼ Stop' : '🎙 Speak'}</button><button className="button-primary" onClick={() => runPendingQuery(queryText)}>Ask <span>→</span></button></div><div className="voice-control-meta"><span role="status" aria-live="polite">{speechMessage[speechStates.query]}</span><label>Voice language<select aria-label="Voice language" value={locale} onChange={(event) => { invalidateSpeechSession(); setLocale(event.target.value as 'en-IN' | 'hi-IN') }}><option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option></select></label><small>Locale availability depends on this browser; typing remains available.</small></div><button className="text-button selected-context" onClick={() => runPendingQuery(queryText || 'What is pending?', true)}>Use selected class & subject: {className} · {subject}</button></section>
+            <section className="card pending-controls"><div><span className="eyebrow">OPEN WORK</span><h2>What still needs attention?</h2><p className="helper">Ask by voice or type a question. Results stay separate by kind.</p></div><div className="query-row"><input value={queryText} onChange={(event) => { invalidateSpeechSession(); setSpeechText('query', event.target.value) }} placeholder={`What is pending for ${className} ${subject.toLowerCase()}?`} aria-label="Ask about pending work" /><button className={`speech-mini ${speechStates.query === 'listening' ? 'is-listening' : ''}`} onClick={() => requestRecognition('query')} aria-label="Voice input for pending-work question" aria-pressed={speechStates.query === 'listening'}>{speechStates.query === 'listening' ? '◼ Stop' : '🎙 Speak'}</button><button className="button-primary" onClick={() => runPendingQuery()}>Ask <span>→</span></button></div><div className="voice-control-meta"><span role="status" aria-live="polite">{speechMessage[speechStates.query]}</span><label>Voice language<select aria-label="Voice language" value={locale} onChange={(event) => { invalidateSpeechSession(); setLocale(event.target.value as 'en-IN' | 'hi-IN') }}><option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option></select></label><small>Locale availability depends on this browser; typing remains available.</small></div><button className="text-button selected-context" onClick={() => runPendingQuery(true)}>Use selected class & subject: {className} · {subject}</button></section>
             <section className="pending-grid" aria-label="Pending work categories">
               <PendingGroup title="Pending topics" subtitle="Not yet covered" icon="○" items={currentQueryResult?.pendingTopics || pending.pendingTopics} />
               <PendingGroup title="Partly done" subtitle="Needs more class time" icon="◐" items={currentQueryResult?.partialTopics || pending.partialTopics} />
               <PendingGroup title="Next-class tasks" subtitle="Follow-ups you set" icon="↗" items={currentQueryResult?.openTasks || pending.openTasks} />
             </section>
-            <section className="card completion-card"><div className="section-title"><div><span className="step-marker violet">✓</span><span className="eyebrow">TASK FOLLOW-UP</span><h2>Did you finish a task?</h2></div></div><p className="helper">Name the task exactly. Select the matching open task, review its lesson details, then confirm.</p><div className="query-row"><input value={completeText} onChange={(event) => { invalidateSpeechSession(); setCompleteText(event.target.value) }} placeholder={`Mark diagrams complete for ${className} ${subject.toLowerCase()}.`} aria-label="Task completion request" /><button className={`speech-mini ${speechStates.completion === 'listening' ? 'is-listening' : ''}`} onClick={() => requestRecognition('completion')} aria-label="Voice input for task completion request" aria-pressed={speechStates.completion === 'listening'}>{speechStates.completion === 'listening' ? '◼ Stop' : '🎙 Speak'}</button><button className="button-secondary" onClick={() => proposeCompletion(completeText)}>Find task</button></div><div className="voice-control-meta"><span role="status" aria-live="polite">{speechMessage[speechStates.completion]}</span><label>Voice language<select aria-label="Voice language" value={locale} onChange={(event) => { invalidateSpeechSession(); setLocale(event.target.value as 'en-IN' | 'hi-IN') }}><option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option></select></label><small>Locale availability depends on this browser; typing remains available.</small></div><button className="text-button selected-context" onClick={() => proposeCompletion(completeText || `Mark ${pending.openTasks[0]?.label || 'task'} complete`, true)}>Use selected class & subject: {className} · {subject}</button>
+            <section className="card completion-card"><div className="section-title"><div><span className="step-marker violet">✓</span><span className="eyebrow">TASK FOLLOW-UP</span><h2>Did you finish a task?</h2></div></div><p className="helper">Name the task exactly. Select the matching open task, review its lesson details, then confirm.</p><div className="query-row"><input value={completeText} onChange={(event) => { invalidateSpeechSession(); setSpeechText('completion', event.target.value) }} placeholder={`Mark diagrams complete for ${className} ${subject.toLowerCase()}.`} aria-label="Task completion request" /><button className={`speech-mini ${speechStates.completion === 'listening' ? 'is-listening' : ''}`} onClick={() => requestRecognition('completion')} aria-label="Voice input for task completion request" aria-pressed={speechStates.completion === 'listening'}>{speechStates.completion === 'listening' ? '◼ Stop' : '🎙 Speak'}</button><button className="button-secondary" onClick={() => proposeCompletion()}>Find task</button></div><div className="voice-control-meta"><span role="status" aria-live="polite">{speechMessage[speechStates.completion]}</span><label>Voice language<select aria-label="Voice language" value={locale} onChange={(event) => { invalidateSpeechSession(); setLocale(event.target.value as 'en-IN' | 'hi-IN') }}><option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option></select></label><small>Locale availability depends on this browser; typing remains available.</small></div><button className="text-button selected-context" onClick={() => proposeCompletion(true, `Mark ${pending.openTasks[0]?.label || 'task'} complete`)}>Use selected class & subject: {className} · {subject}</button>
               {completionCandidates && !selectedCompletion && <div className="task-candidates" role="group" aria-label="Matching open tasks"><h3>{completionCandidates.length === 1 ? 'One open task found' : `${completionCandidates.length} open tasks found`}</h3>{completionCandidates.map((candidate) => <label className="task-candidate" key={candidate.taskId}><input type="radio" name="completion-candidate" value={candidate.taskId} checked={selectedCandidateId === candidate.taskId} onChange={() => setSelectedCandidateId(candidate.taskId)} aria-label={`Select ${candidate.label} from ${candidate.recordLabel}`} /><span><strong>{candidate.label}</strong><b>{candidate.recordLabel}</b><small>{candidate.className} · {candidate.subject} · Lesson date {candidate.lessonDate}</small><small>Topics: {candidate.topicContext.length ? candidate.topicContext.join(', ') : 'No topic notes'}</small><small>Instruction: {candidate.instruction || 'No task instruction'}</small>{candidate.recordedAt && <small>Lesson recorded: {candidate.recordedAt}</small>}</span></label>)}<div className="candidate-actions"><button className="button-primary" disabled={!selectedCandidateId} onClick={reviewSelectedCompletion}>Review selected task</button><button className="button-quiet" onClick={cancelCompletion}>Cancel task selection</button></div></div>}
               {selectedCompletion && <div className="completion-proposal"><div className="task-check">✓</div><div><small>REVIEW SELECTED TASK · {selectedCompletion.className} · {selectedCompletion.subject}</small><strong>{selectedCompletion.label}</strong><span>{selectedCompletion.recordLabel} · Lesson date {selectedCompletion.lessonDate}</span><span>Topics: {selectedCompletion.topicContext.length ? selectedCompletion.topicContext.join(', ') : 'No topic notes'}</span><span>Instruction: {selectedCompletion.instruction || 'No task instruction'}</span>{selectedCompletion.recordedAt && <span>Lesson recorded: {selectedCompletion.recordedAt}</span>}</div><button className="button-quiet" onClick={cancelCompletion}>Cancel completion</button><button className="button-primary" onClick={confirmCompletion}>Confirm completion</button></div>}
             </section>
