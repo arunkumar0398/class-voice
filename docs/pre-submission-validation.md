@@ -2,18 +2,27 @@
 
 **Date:** 2026-11-29 · **Branch:** `main`
 
+This report preserves the original pre-merge validation record and adds the separate post-merge CI result below. Historical local, container, and HTTP checks are labeled by when they were performed; they are not evidence from post-merge CI.
+
 ## Repository state
 
 At the start of validation, `git status --short` showed only untracked prototype files and `git diff --stat` / `git diff --check` showed no tracked changes. No `AGENTS.md` was present in the project root or its parent. The existing README documents local startup, Docker, and the teacher walkthrough. The only file added by this validation pass is this report; no implementation changes were needed.
 
-## Automated checks
+## Initial pre-merge automated checks
 
 - `npm test -- --reporter=dot` — **passed**, 4 test files and 20 tests.
 - `npm run lint` — **passed**.
 - `npx tsc -b --pretty false` — **passed**.
 - `npm run build` — **passed**; TypeScript build and Vite production bundle completed.
 
-The existing tests cover lesson parsing and review, confirmed creation, separate completed/partial/pending topic and next-class task groups, class/subject scoping, ambiguous and colliding task matches, confirmation before task completion, correction history, IndexedDB persistence after reopen, denied/unsupported speech text fallback, and editing recognized text. English and the documented narrow Roman-script Hinglish parser fixtures pass. Tests use fictional records and mocked speech APIs; they do not establish real browser recognition.
+These initial checks were recorded before PR #2 merged. The existing tests cover lesson parsing and review, confirmed creation, separate completed/partial/pending topic and next-class task groups, class/subject scoping, ambiguous and colliding task matches, confirmation before task completion, correction history, IndexedDB persistence after reopen, denied/unsupported speech text fallback, and editing recognized text. English and the documented narrow Roman-script Hinglish parser fixtures pass. Tests use fictional records and mocked speech APIs; they do not establish real browser recognition.
+
+## Separate pre-merge follow-up local results
+
+- An earlier Codex Desktop response supplied by the user reported **45 tests**, lint, production build/TypeScript checks, and Docker image build passing locally before merge. These checks were **not rerun locally on `main`**.
+- The PR #2 description reports **38 tests** for its local run. This is a separate reported count and is not the post-merge CI result.
+
+These two local reports are retained as separate pre-merge evidence and are not combined with or presented as post-merge CI.
 
 ## Privacy inspection
 
@@ -21,7 +30,9 @@ Source inspection found no app-side `fetch`, `XMLHttpRequest`, or console loggin
 
 This inspection covers the app implementation; it cannot establish how a browser or its speech provider processes audio.
 
-## Docker and HTTP
+## Pre-merge Docker and HTTP
+
+The container and HTTP observations below were made before PR #2 merged and remain historical pre-merge evidence.
 
 - Existing container `classvoice-check` was already healthy and mapped `0.0.0.0:3000->3000/tcp`; it was reused and left running.
 - `docker build -t classvoice .` — **passed** (Docker reported the build complete; build layers were cached).
@@ -47,3 +58,12 @@ These checks validate the image build and HTTP serving only. They do not validat
 - A person must opt in through the app and grant browser microphone permission themselves before any live speech check; record browser/version, OS, available locale, and outcome without retaining the phrase, transcript, or audio.
 - A real teacher walkthrough remains necessary to assess usability and value; no teacher result is claimed here.
 - Recheck any remaining hackathon submission requirements separately. These checks alone do not establish teacher value or complete submission validation.
+
+## Post-merge verification (2026-11-29)
+
+- [PR #2](https://github.com/arunkumar0398/class-voice/pull/2) was merged into `main` at merge commit `e7245899d5ac30a5b614d85744925a6749df285e`.
+- [GitHub Actions run #6](https://github.com/arunkumar0398/class-voice/actions/runs/46270588910), run ID `46270588910`, was triggered by `push`, completed successfully, and checked out `main` at `e7245899d5ac30a5b614d85744925a6749df285e`.
+- Run #6 logs show dependency installation, `npm test` (**4 test files; 45 tests passed**), lint, `npm run build`, and Docker image build passed. The repository's `build` script is `tsc -b && vite build`, so TypeScript checking is included in that build result.
+- The Docker image build does not verify a running container or HTTP serving. The separately recorded container and HTTP smoke checks above are pre-merge only.
+
+Live browser speech remains **unverified/pending**. The real-teacher walkthrough remains **unverified/pending**. CI and mocked speech tests do not satisfy either human validation gate, and this report does not claim submission readiness.
