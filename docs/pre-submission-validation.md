@@ -1,0 +1,49 @@
+# ClassVoice pre-submission validation
+
+**Date:** 2026-11-29 · **Branch:** `main`
+
+## Repository state
+
+At the start of validation, `git status --short` showed only untracked prototype files and `git diff --stat` / `git diff --check` showed no tracked changes. No `AGENTS.md` was present in the project root or its parent. The existing README documents local startup, Docker, and the teacher walkthrough. The only file added by this validation pass is this report; no implementation changes were needed.
+
+## Automated checks
+
+- `npm test -- --reporter=dot` — **passed**, 4 test files and 20 tests.
+- `npm run lint` — **passed**.
+- `npx tsc -b --pretty false` — **passed**.
+- `npm run build` — **passed**; TypeScript build and Vite production bundle completed.
+
+The existing tests cover lesson parsing and review, confirmed creation, separate completed/partial/pending topic and next-class task groups, class/subject scoping, ambiguous and colliding task matches, confirmation before task completion, correction history, IndexedDB persistence after reopen, denied/unsupported speech text fallback, and editing recognized text. English and the documented narrow Roman-script Hinglish parser fixtures pass. Tests use fictional records and mocked speech APIs; they do not establish real browser recognition.
+
+## Privacy inspection
+
+Source inspection found no app-side `fetch`, `XMLHttpRequest`, or console logging in `src`. IndexedDB stores structured lesson entries and required change history; the schema has no raw audio or transcript fields. The interface discloses that browser recognition availability and processing depend on the browser and may involve its speech provider before presenting its in-app voice opt-in. Declining leaves text entry available. ClassVoice does not claim that browser speech is on-device. No real audio or classroom data was used during this pass.
+
+This inspection covers the app implementation; it cannot establish how a browser or its speech provider processes audio.
+
+## Docker and HTTP
+
+- Existing container `classvoice-check` was already healthy and mapped `0.0.0.0:3000->3000/tcp`; it was reused and left running.
+- `docker build -t classvoice .` — **passed** (Docker reported the build complete; build layers were cached).
+- `curl.exe --fail --silent --show-error -I http://localhost:3000` — **passed**, HTTP `200 OK`, `Content-Type: text/html`; served HTML identifies the ClassVoice app.
+- The documented run command is `docker run --rm -p 3000:3000 classvoice`. It was not run because the existing app container was reused, as requested.
+
+These checks validate the image build and HTTP serving only. They do not validate host-browser microphone access or speech recognition.
+
+## Host-browser speech
+
+**Live speech: unverified.** No browser/device/locale was used for live recognition. No person opted in, no microphone permission was granted, and no live capture was started. Automated tests mock recognition, including unsupported and denied states. The parser supports a small documented set of Indian-English and Roman-script Hinglish patterns; this does not prove that `en-IN`, `hi-IN`, or code-switched Hinglish will be recognized by any browser. Hinglish is not a guaranteed browser locale.
+
+## Teacher walkthrough
+
+**Not performed with a real teacher.** Checklist for a future teacher session:
+
+1. Log a lesson update: choose a class and subject, review and correct the proposed topics/tasks, then confirm the save.
+2. Find unfinished work: retrieve pending, partial, and open-task groups for the selected class and subject and check that they remain distinct.
+3. Complete a next-class task: propose a task completion, review the single matched task, and confirm the change.
+
+## Remaining validation and submission gates
+
+- A person must opt in through the app and grant browser microphone permission themselves before any live speech check; record browser/version, OS, available locale, and outcome without retaining the phrase, transcript, or audio.
+- A real teacher walkthrough remains necessary to assess usability and value; no teacher result is claimed here.
+- Recheck any remaining hackathon submission requirements separately. These checks alone do not establish teacher value or complete submission validation.
