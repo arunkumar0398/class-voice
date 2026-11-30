@@ -41,7 +41,7 @@ The container and HTTP observations below were made before PR #2 merged and rema
 
 These checks validate the image build and HTTP serving only. They do not validate host-browser microphone access or speech recognition.
 
-## Host-browser speech
+## Host-browser speech (initial validation, 2026-11-29)
 
 **Live speech: unverified.** No browser/device/locale was used for live recognition. No person opted in, no microphone permission was granted, and no live capture was started. Automated tests mock recognition, including unsupported and denied states. The parser supports a small documented set of Indian-English and Roman-script Hinglish patterns; this does not prove that `en-IN`, `hi-IN`, or code-switched Hinglish will be recognized by any browser. Hinglish is not a guaranteed browser locale.
 
@@ -55,7 +55,7 @@ These checks validate the image build and HTTP serving only. They do not validat
 
 ## Remaining validation and submission gates
 
-- A person must opt in through the app and grant browser microphone permission themselves before any live speech check; record browser/version, OS, available locale, and outcome without retaining the phrase, transcript, or audio.
+- For any further live speech check, a person must opt in through the app and grant browser microphone permission themselves; record browser/version, OS, available locale, and outcome without retaining the phrase, transcript, or audio.
 - A real teacher walkthrough remains necessary to assess usability and value; no teacher result is claimed here.
 - Recheck any remaining hackathon submission requirements separately. These checks alone do not establish teacher value or complete submission validation.
 
@@ -66,4 +66,17 @@ These checks validate the image build and HTTP serving only. They do not validat
 - Run #6 logs show dependency installation, `npm test` (**4 test files; 45 tests passed**), lint, `npm run build`, and Docker image build passed. The repository's `build` script is `tsc -b && vite build`, so TypeScript checking is included in that build result.
 - The Docker image build does not verify a running container or HTTP serving. The separately recorded container and HTTP smoke checks above are pre-merge only.
 
-Live browser speech remains **unverified/pending**. The real-teacher walkthrough remains **unverified/pending**. CI and mocked speech tests do not satisfy either human validation gate, and this report does not claim submission readiness.
+Comprehensive live browser speech validation remains **unverified/pending**. The real-teacher walkthrough remains **unverified/pending**. CI and mocked speech tests do not satisfy these human validation gates, and this report does not claim submission readiness.
+
+## Reported manual speech test (date not supplied)
+
+Codex Desktop reported one manual speech test against source commit `d9e817f8080fd6e3a9e6ca57b17033138aa6a774`:
+
+- Environment: desktop Google Chrome on Windows, with `en-IN` selected. Browser version was unavailable.
+- The user reported opting in and granting permission; the browser's microphone permission state was not independently exposed.
+- The app's availability check succeeded. Recognition construction was reached, `.start()` was called, and `onstart` fired.
+- A final result reached the draft and `onend` fired. No startup exception or recognition error was observed.
+- No lesson or task was saved, and the test content was cleared.
+- The earlier in-app browser network fallback remains unexplained. This Chrome result does not establish its cause or prove audio is processed locally.
+
+This is one reported manual test, not comprehensive speech validation. Broader browser speech behavior remains **unverified/pending**. The real-teacher walkthrough remains **unverified/pending**; this report does not claim submission readiness.
