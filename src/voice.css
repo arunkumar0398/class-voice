@@ -14,6 +14,9 @@
 .voice-copy{min-width:0}
 .voice-status{min-width:0;line-height:1.4;overflow-wrap:anywhere}
 .voice-status i{background:#337455}
+.mic-button.is-listening{color:#a7443a}
+.voice-status.status-unsupported,.voice-status.status-permission-denied,.voice-status.status-error{color:#946338}
+.voice-status.status-unsupported i,.voice-status.status-permission-denied i,.voice-status.status-error i{background:#a8763e}
 .voice-copy small{white-space:normal;overflow-wrap:anywhere;line-height:1.4;color:#58665c}
 .locale-select{min-width:0;max-width:100%;margin-left:0;color:#506055}
 .speech-mini{flex:0 0 auto;width:auto;min-width:44px;min-height:44px;height:auto;display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:8px 11px;white-space:nowrap;border-color:#7d8a80}
