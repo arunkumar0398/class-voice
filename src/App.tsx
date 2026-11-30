@@ -19,6 +19,7 @@ type SpeechConstructor = (new () => SpeechRecognitionLike) & { available?: (opti
 type SpeechWindow = Window & { SpeechRecognition?: SpeechConstructor; webkitSpeechRecognition?: SpeechConstructor }
 type SpeechTarget = 'lesson' | 'query' | 'completion'
 type SpeechUiState = 'ready' | 'listening' | 'recognized' | 'stopped' | 'unsupported' | 'permission-denied' | 'error'
+type SpeechFailure = { state: 'unsupported' | 'permission-denied' | 'error'; message: string }
 type SpeechSession = {
   target: SpeechTarget
   locale: 'en-IN' | 'hi-IN'
@@ -50,6 +51,39 @@ export function joinSpeechText(baseText: string, finalizedText: string): string 
   const base = baseText.trimEnd()
   const finalized = finalizedText.trim()
   return base && finalized ? `${base} ${finalized}` : base || finalized
+}
+
+function classifySpeechFailure(value: unknown): SpeechFailure {
+  const error = typeof value === 'object' && value !== null ? value as { name?: unknown; code?: unknown } : null
+  const code = typeof value === 'string' ? value : typeof error?.code === 'string' ? error.code : ''
+  const name = typeof error?.name === 'string' ? error.name : ''
+  const values = [code, name]
+
+  if (values.some((item) => item === 'not-allowed' || item === 'NotAllowedError')) {
+    return { state: 'permission-denied', message: 'Microphone access was denied. Please use or edit the text entry.' }
+  }
+  if (values.some((item) => item === 'service-not-allowed' || item === 'ServiceNotAllowedError')) {
+    return { state: 'error', message: 'The browser or its speech policy blocked the selected recognition service. Please use or edit the text entry.' }
+  }
+  if (values.some((item) => item === 'language-not-supported' || item === 'LanguageNotSupportedError')) {
+    return { state: 'unsupported', message: 'This browser does not support the selected speech language. Please use or edit the text entry.' }
+  }
+  if (values.some((item) => item === 'no-speech' || item === 'NoSpeechError')) {
+    return { state: 'error', message: 'No speech was detected. Please use or edit the text entry.' }
+  }
+  if (values.some((item) => ['audio-capture', 'AudioCaptureError', 'NotFoundError', 'NotReadableError'].includes(item))) {
+    return { state: 'error', message: 'An audio input is unavailable. Please use or edit the text entry.' }
+  }
+  if (values.some((item) => item === 'network' || item === 'NetworkError')) {
+    return { state: 'error', message: 'The speech service could not complete a network request. Please use or edit the text entry.' }
+  }
+  if (values.some((item) => item === 'aborted' || item === 'AbortError')) {
+    return { state: 'error', message: 'Speech recognition stopped before completing. Please use or edit the text entry.' }
+  }
+  if (values.includes('SecurityError')) {
+    return { state: 'error', message: 'Speech recognition is blocked by this browser or page security context. Please use or edit the text entry.' }
+  }
+  return { state: 'error', message: 'Speech recognition failed. Please use or edit the text entry.' }
 }
 
 function sampleLessons(): LessonEntry[] {
@@ -286,13 +320,10 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
         speechSessionRef.current = null
         setSpeechText(target, joinSpeechText(activeSession.baseText, activeSession.finalText))
         activeSession.interimText = ''
-        const denied = event.error === 'not-allowed' || event.error === 'service-not-allowed'
-        setSpeechTargetStatus(target, denied ? 'permission-denied' : 'error')
-        setNotice(denied
-          ? 'Microphone access was denied. Text entry remains available.'
-          : event.error === 'language-not-supported' || event.error === 'service-not-allowed'
-            ? 'This browser cannot use the selected speech locale here. Text entry remains available.'
-            : 'Speech recognition had an error. Please use or edit the text entry.')
+        try { activeSession.recognition.stop() } catch { /* The browser may already have stopped it. */ }
+        const failure = classifySpeechFailure(event.error)
+        setSpeechTargetStatus(target, failure.state)
+        setNotice(failure.message)
       }
       recognition.onend = () => {
         if (activeSession.invalidated || speechSessionRef.current !== activeSession) return
@@ -304,15 +335,17 @@ export default function App({ pendingLookup = defaultPendingLookup }: { pendingL
       }
       recognition.start()
     } catch (error) {
+      if (attempt !== speechAttemptRef.current) return
       if (session) {
         session.invalidated = true
         if (speechSessionRef.current === session) speechSessionRef.current = null
+        setSpeechText(target, joinSpeechText(session.baseText, session.finalText))
+        session.interimText = ''
+        try { session.recognition.stop() } catch { /* The browser may already have stopped it. */ }
       }
-      const denied = error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')
-      setSpeechTargetStatus(target, denied ? 'permission-denied' : 'error')
-      setNotice(denied
-        ? 'Microphone access was denied. Text entry remains available.'
-        : 'Speech recognition could not start or the selected locale is unavailable. Text entry remains available.')
+      const failure = classifySpeechFailure(error)
+      setSpeechTargetStatus(target, failure.state)
+      setNotice(failure.message)
     }
   }
 

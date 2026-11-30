@@ -17,7 +17,7 @@ type MockRecognition = {
 
 let recognitionInstances: MockRecognition[] = []
 
-function installRecognitionMock(startError?: Error) {
+function installRecognitionMock(options: { constructorError?: Error; startError?: Error; onStart?: (recognition: MockRecognition) => void } = {}) {
   class RecognitionMock implements MockRecognition {
     lang = ''
     continuous = false
@@ -25,9 +25,15 @@ function installRecognitionMock(startError?: Error) {
     onresult: MockRecognition['onresult'] = null
     onerror: MockRecognition['onerror'] = null
     onend: MockRecognition['onend'] = null
-    start = vi.fn(() => { if (startError) throw startError })
+    start = vi.fn(() => {
+      options.onStart?.(this)
+      if (options.startError) throw options.startError
+    })
     stop = vi.fn()
-    constructor() { recognitionInstances.push(this) }
+    constructor() {
+      if (options.constructorError) throw options.constructorError
+      recognitionInstances.push(this)
+    }
   }
   Object.defineProperty(window, 'SpeechRecognition', { configurable: true, value: RecognitionMock })
 }
@@ -171,6 +177,150 @@ describe('ClassVoice teacher flow', () => {
     expect(editor.value).toContain('photosynthesis')
     fireEvent.change(editor, { target: { value: `${editor.value} Edited by teacher.` } })
     expect(editor.value).toContain('Edited by teacher')
+  })
+
+  it.each([
+    ['not-allowed', 'Microphone access was denied. Please use or edit the text entry.', 'Microphone denied · type below'],
+    ['service-not-allowed', 'The browser or its speech policy blocked the selected recognition service. Please use or edit the text entry.', 'Voice error · type below'],
+    ['language-not-supported', 'This browser does not support the selected speech language. Please use or edit the text entry.', 'Voice unavailable · type below'],
+    ['no-speech', 'No speech was detected. Please use or edit the text entry.', 'Voice error · type below'],
+    ['audio-capture', 'An audio input is unavailable. Please use or edit the text entry.', 'Voice error · type below'],
+    ['network', 'The speech service could not complete a network request. Please use or edit the text entry.', 'Voice error · type below'],
+    ['aborted', 'Speech recognition stopped before completing. Please use or edit the text entry.', 'Voice error · type below'],
+    ['future-error-code', 'Speech recognition failed. Please use or edit the text entry.', 'Voice error · type below'],
+  ])('handles the %s recognition error without saving or retaining interim text', async (code, message, status) => {
+    installRecognitionMock()
+    render(<App />)
+    await waitForDemoSeed()
+    const editor = screen.getByRole('textbox', { name: 'Lesson update text' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'Typed lesson note' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    const session = recognitionInstances[0]
+    speechResult(session, 'final note', true)
+    speechResult(session, 'interim note', false)
+
+    act(() => session.onerror?.({ error: code }))
+
+    expect(editor.value).toBe('Typed lesson note final note')
+    expect(screen.getByText(message, { exact: true })).toBeTruthy()
+    expect(screen.getByText(status)).toBeTruthy()
+    if (code === 'service-not-allowed') expect(screen.queryByText('Microphone access was denied. Please use or edit the text entry.')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Voice input for lesson update' }).getAttribute('aria-pressed')).toBe('false')
+    expect(session.stop).toHaveBeenCalledOnce()
+    expect(editor.disabled).toBe(false)
+    expect(await readLessonRecords()).toHaveLength(2)
+
+    act(() => {
+      session.onresult?.({ resultIndex: 2, results: [{ isFinal: true, 0: { transcript: 'late final' } }] })
+      session.onerror?.({ error: 'not-allowed' })
+      session.onend?.()
+    })
+    expect(editor.value).toBe('Typed lesson note final note')
+    expect(screen.getByText(message, { exact: true })).toBeTruthy()
+    expect(await readLessonRecords()).toHaveLength(2)
+  })
+
+  it.each([
+    ['NotAllowedError', 'Microphone access was denied. Please use or edit the text entry.', 'Microphone denied · type below'],
+    ['SecurityError', 'Speech recognition is blocked by this browser or page security context. Please use or edit the text entry.', 'Voice error · type below'],
+    ['LanguageNotSupportedError', 'This browser does not support the selected speech language. Please use or edit the text entry.', 'Voice unavailable · type below'],
+    ['NotFoundError', 'An audio input is unavailable. Please use or edit the text entry.', 'Voice error · type below'],
+    ['NotReadableError', 'An audio input is unavailable. Please use or edit the text entry.', 'Voice error · type below'],
+    ['NetworkError', 'The speech service could not complete a network request. Please use or edit the text entry.', 'Voice error · type below'],
+    ['AbortError', 'Speech recognition stopped before completing. Please use or edit the text entry.', 'Voice error · type below'],
+    ['Error', 'Speech recognition failed. Please use or edit the text entry.', 'Voice error · type below'],
+  ])('classifies a thrown %s exception by stable name', async (name, expectedMessage, expectedStatus) => {
+    const thrown = new Error('unstable implementation message')
+    thrown.name = name
+    installRecognitionMock({ startError: thrown })
+    render(<App />)
+    await waitForDemoSeed()
+    const editor = screen.getByRole('textbox', { name: 'Lesson update text' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'Typed note' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    await waitFor(() => expect(screen.getByText(expectedMessage, { exact: true })).toBeTruthy())
+    expect(screen.getByText(expectedStatus)).toBeTruthy()
+    expect(editor.value).toBe('Typed note')
+    expect(screen.getByRole('button', { name: 'Voice input for lesson update' }).getAttribute('aria-pressed')).toBe('false')
+    expect(recognitionInstances[0].stop).toHaveBeenCalledOnce()
+    expect(await readLessonRecords()).toHaveLength(2)
+  })
+
+  it('preserves typed and finalized text but discards interim text when start throws', async () => {
+    const startError = new Error('network failure')
+    startError.name = 'NetworkError'
+    installRecognitionMock({
+      startError,
+      onStart: (session) => {
+        speechResult(session, 'final note', true)
+        speechResult(session, 'interim note', false)
+      },
+    })
+    render(<App />)
+    await waitForDemoSeed()
+    const editor = screen.getByRole('textbox', { name: 'Lesson update text' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'Typed note' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+
+    await waitFor(() => expect(screen.getByText('The speech service could not complete a network request. Please use or edit the text entry.', { exact: true })).toBeTruthy())
+    expect(editor.value).toBe('Typed note final note')
+    expect(editor.value).not.toContain('interim note')
+    expect(recognitionInstances[0].stop).toHaveBeenCalledOnce()
+    expect(screen.getByRole('button', { name: 'Voice input for lesson update' }).getAttribute('aria-pressed')).toBe('false')
+    expect(await readLessonRecords()).toHaveLength(2)
+  })
+
+  it.each([
+    ['NotAllowedError', 'Microphone access was denied. Please use or edit the text entry.'],
+    ['service-not-allowed', 'The browser or its speech policy blocked the selected recognition service. Please use or edit the text entry.'],
+    ['language-not-supported', 'This browser does not support the selected speech language. Please use or edit the text entry.'],
+    ['network', 'The speech service could not complete a network request. Please use or edit the text entry.'],
+    ['SecurityError', 'Speech recognition is blocked by this browser or page security context. Please use or edit the text entry.'],
+    ['unknown-code', 'Speech recognition failed. Please use or edit the text entry.'],
+  ])('uses a recoverable fallback when Speech.available rejects with %s', async (failureCode, message) => {
+    installRecognitionMock()
+    const speech = (window as unknown as { SpeechRecognition: { available?: (options: { langs: string[]; processLocally: boolean }) => Promise<string> } }).SpeechRecognition
+    const failure = failureCode === 'SecurityError' ? Object.assign(new Error('varying message'), { name: failureCode }) : Object.assign(new Error('varying message'), { code: failureCode })
+    speech.available = vi.fn().mockRejectedValue(failure)
+    render(<App />)
+    await waitForDemoSeed()
+    const editor = screen.getByRole('textbox', { name: 'Lesson update text' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'Typed note' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    await waitFor(() => expect(screen.getByText(message, { exact: true })).toBeTruthy())
+    expect(editor.value).toBe('Typed note')
+    expect(screen.getByRole('button', { name: 'Voice input for lesson update' }).getAttribute('aria-pressed')).toBe('false')
+    expect(await readLessonRecords()).toHaveLength(2)
+    expect(recognitionInstances).toHaveLength(0)
+  })
+
+  it('handles construction exceptions and never constructs before explicit consent', async () => {
+    const deniedConstructor = vi.fn()
+    class NeverConstructed { constructor() { deniedConstructor() } }
+    Object.defineProperty(window, 'SpeechRecognition', { configurable: true, value: NeverConstructed })
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    expect(deniedConstructor).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Keep typing' }))
+    expect(deniedConstructor).not.toHaveBeenCalled()
+
+    cleanup()
+    await resetDatabase()
+    const constructorError = new Error('constructor failed')
+    constructorError.name = 'NotAllowedError'
+    installRecognitionMock({ constructorError })
+    render(<App />)
+    await waitForDemoSeed()
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input for lesson update' }))
+    expect(recognitionInstances).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
+    await waitFor(() => expect(screen.getByText('Microphone access was denied. Please use or edit the text entry.', { exact: true })).toBeTruthy())
+    expect(screen.getByRole('button', { name: 'Voice input for lesson update' }).getAttribute('aria-pressed')).toBe('false')
+    expect(await readLessonRecords()).toHaveLength(2)
   })
 
   it('reviews and saves a corrected lesson only after confirmation, then retains correction history', async () => {
@@ -465,7 +615,7 @@ describe('ClassVoice teacher flow', () => {
     await openPending()
     fireEvent.click(screen.getByRole('button', { name: 'Voice input for pending-work question' }))
     fireEvent.click(screen.getByRole('button', { name: 'I understand · enable voice' }))
-    expect(screen.getByText('Voice unavailable · type below')).toBeTruthy()
+    expect(screen.getAllByText('Voice unavailable · type below').length).toBeGreaterThan(0)
     fireEvent.change(screen.getByRole('textbox', { name: 'Ask about pending work' }), { target: { value: 'typed after unsupported' } })
     expect((screen.getByRole('textbox', { name: 'Ask about pending work' }) as HTMLInputElement).value).toBe('typed after unsupported')
 
@@ -481,7 +631,7 @@ describe('ClassVoice teacher flow', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Voice input for task completion request' }))
     const localeError = recognitionInstances[1]
     act(() => localeError.onerror?.({ error: 'language-not-supported' }))
-    expect(screen.getByText('Voice error · type below')).toBeTruthy()
+    expect(screen.getAllByText('Voice unavailable · type below').length).toBeGreaterThan(0)
     expect((screen.getByRole('textbox', { name: 'Task completion request' }) as HTMLInputElement).value).toBe('typed after denial')
   })
 
